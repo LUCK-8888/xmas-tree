@@ -52,8 +52,7 @@ jobs:
         run: |
           cd work
           mkdir -p ../out
-          ./node_modules/.bin/esbuild src/main.ts --bundle --minify --format=esm --target=es2017 --outdir=../out --entry-names=main --loader:.woff2=dataurl --loader:.woff=ds
-dataurl --define:import.meta.env.BASE_URL='"./"'
+          ./node_modules/.bin/esbuild src/main.ts --bundle --minify --format=esm --target=es2017 --outdir=../out --entry-names=main --loader:.woff2=dataurl --loader:.woff=dataurl --define:import.meta.env.BASE_URL='"./"'
           ./node_modules/.bin/esbuild src/camera/handWorker.ts --bundle --minify --format=iife --target=es2017 --outfile=../out/worker.js
 
       - name: Assemble single HTML
