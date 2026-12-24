@@ -1,0 +1,472 @@
+diff --git a/src/app/App.ts b/src/app/App.ts
+index 6ac7386..d3f29a0 100644
+--- a/src/app/App.ts
++++ b/src/app/App.ts
+@@ -781,6 +781,10 @@ export class App {
+ 
+   private onCameraStatus(status: CameraStatus, message: string): void {
+     this.cameraStatus = status;
++    // 微信内置浏览器（尤其老版本 / 首次安装）常无法调用摄像头：直接告诉用户怎么换浏览器打开
++    if (/MicroMessenger/i.test(navigator.userAgent) && (status === 'denied' || status === 'unavailable' || status === 'error')) {
++      message = '微信内无法调用摄像头：请点右上角「···」选择「在浏览器打开」';
++    }
+     this.ui.update({ camera: status, cameraMessage: message });
+     if (status === 'denied') this.ui.toast({ message, kind: 'error', duration: 6000 });
+     else if (status === 'streaming') this.ui.toast({ message: '摄像头已启动 · 把手举到镜头前试试', kind: 'success' });
+diff --git a/src/camera/EmbeddedAssets.ts b/src/camera/EmbeddedAssets.ts
+new file mode 100644
+index 0000000..2ed2f2c
+--- /dev/null
++++ b/src/camera/EmbeddedAssets.ts
+@@ -0,0 +1,149 @@
++/**
++ * 单文件版资源内嵌。
++ *
++ * 原版运行时从同源目录加载 MediaPipe wasm 运行时（mediapipe/wasm）与手部模型
++ * （models/hand_landmarker.task），识别线程也是独立的 handWorker.js 文件。
++ * 压成单个 HTML 后没有这些文件了：三份二进制（模块版 wasm 加载器 JS、wasm 本体、
++ * 手部模型）和识别 Worker 脚本都以 gzip + base64 的形式写在 HTML 里的
++ * <script type="application/octet-stream" id="aurora-asset-*"> 标签中，
++ * 运行时解码成 Blob URL / Uint8Array，不访问网络也不依赖同目录文件。
++ *
++ * 识别 Worker 里没有 DOM，读不到这些标签，所以压缩后的字节数组由主线程通过
++ * init 消息随 WorkerRequest 一起传进去（见 workerProtocol.ts / handWorker.ts）。
++ */
++
++import { gunzipSync } from 'fflate';
++
++/** 三份压缩资源：都是 gzip 字节 */
++export interface CompressedAssets {
++  /** vision_wasm_module_internal.js 的 gzip */
++  wasmJsGz: Uint8Array;
++  /** vision_wasm_module_internal.wasm 的 gzip */
++  wasmBinGz: Uint8Array;
++  /** hand_landmarker.task 的 gzip */
++  modelGz: Uint8Array;
++}
++
++const ID_WASM_JS = 'aurora-asset-wasm-js';
++const ID_WASM_BIN = 'aurora-asset-wasm-bin';
++const ID_MODEL = 'aurora-asset-model';
++const ID_WORKER = 'aurora-asset-worker';
++
++function b64ToBytes(b64: string): Uint8Array {
++  const bin = atob(b64);
++  const len = bin.length;
++  const out = new Uint8Array(len);
++  for (let i = 0; i < len; i++) out[i] = bin.charCodeAt(i);
++  return out;
++}
++
++function readTag(id: string): string {
++  const el = typeof document !== 'undefined' ? document.getElementById(id) : null;
++  const text = el?.textContent?.trim();
++  if (!text) throw new Error(`缺少内嵌资源：${id}`);
++  return text;
++}
++
++async function gunzip(bytes: Uint8Array): Promise<Uint8Array> {
++  // 新版内核走原生 DecompressionStream；微信内置浏览器/老内核没有时退回纯 JS 的 fflate
++  if (typeof DecompressionStream !== 'undefined') {
++    try {
++      const stream = new Blob([bytes as unknown as BlobPart]).stream().pipeThrough(new DecompressionStream('gzip'));
++      const buffer = await new Response(stream).arrayBuffer();
++      return new Uint8Array(buffer);
++    } catch {
++      // 某些 WebView 声明了 DecompressionStream 却拼 stream 失败，继续走兜底
++    }
++  }
++  return gunzipSync(bytes);
++}
++
++/* ------------------------------ 主线程：从 DOM 读取 ------------------------------ */
++
++let domAssets: CompressedAssets | null = null;
++
++/** 读取内嵌在 HTML 里的三份压缩资源（只解 base64，gzip 留到真正用到时再解） */
++export function readDomAssets(): CompressedAssets {
++  if (domAssets) return domAssets;
++  domAssets = {
++    wasmJsGz: b64ToBytes(readTag(ID_WASM_JS)),
++    wasmBinGz: b64ToBytes(readTag(ID_WASM_BIN)),
++    modelGz: b64ToBytes(readTag(ID_MODEL)),
++  };
++  return domAssets;
++}
++
++/* ------------------------------ Worker：由主线程注入 ------------------------------ */
++
++let workerAssets: CompressedAssets | null = null;
++
++/** 识别 Worker 收到 init 消息时把主线程传来的压缩资源存到这里 */
++export function setWorkerAssets(assets: CompressedAssets): void {
++  workerAssets = assets;
++}
++
++function currentAssets(): CompressedAssets {
++  if (workerAssets) return workerAssets;
++  return readDomAssets();
++}
++
++/* ------------------------------ 解码结果缓存 ------------------------------ */
++
++let wasmJsUrlPromise: Promise<string> | null = null;
++let wasmBinUrlPromise: Promise<string> | null = null;
++let modelBufferPromise: Promise<Uint8Array> | null = null;
++
++function blobUrl(bytes: Uint8Array, type: string): string {
++  return URL.createObjectURL(new Blob([bytes as unknown as BlobPart], { type }));
++}
++
++/** 模块版 wasm 加载器 JS（vision_wasm_module_internal.js）解压后的 Blob URL */
++export function getWasmModuleBlobUrl(): Promise<string> {
++  if (!wasmJsUrlPromise) {
++    wasmJsUrlPromise = gunzip(currentAssets().wasmJsGz).then((bytes) => blobUrl(bytes, 'text/javascript'));
++    wasmJsUrlPromise.catch(() => { wasmJsUrlPromise = null; });
++  }
++  return wasmJsUrlPromise;
++}
++
++/** wasm 本体（vision_wasm_module_internal.wasm）解压后的 Blob URL（application/wasm，可流式编译） */
++export function getWasmBinaryBlobUrl(): Promise<string> {
++  if (!wasmBinUrlPromise) {
++    wasmBinUrlPromise = gunzip(currentAssets().wasmBinGz).then((bytes) => blobUrl(bytes, 'application/wasm'));
++    wasmBinUrlPromise.catch(() => { wasmBinUrlPromise = null; });
++  }
++  return wasmBinUrlPromise;
++}
++
++/** 手部关键点模型（hand_landmarker.task）解压后的字节，作为 modelAssetBuffer 传入 */
++export function getModelBuffer(): Promise<Uint8Array> {
++  if (!modelBufferPromise) {
++    modelBufferPromise = gunzip(currentAssets().modelGz);
++    modelBufferPromise.catch(() => { modelBufferPromise = null; });
++  }
++  return modelBufferPromise;
++}
++
++/**
++ * 主线程里把 wasm 加载器模块挂到 globalThis.ModuleFactory 上。
++ * tasks-vision 默认用 <script> 标签加载加载器，而模块版脚本带 export 语法，经典脚本会直接报错；
++ * 所以主线程自己动态 import(blobUrl) 再把默认导出挂回去（每次创建 landmarker 前都要重新挂，
++ * 因为库在创建完模型后会把 ModuleFactory 清掉，GPU 失败回退 CPU 时还要再用一次）。
++ */
++let factoryModule: Promise<{ default: unknown }> | null = null;
++
++export async function ensureVisionModuleFactory(loaderUrl: string): Promise<void> {
++  if (!factoryModule) factoryModule = import(/* webpackIgnore: true */ /* @vite-ignore */ loaderUrl) as Promise<{ default: unknown }>;
++  const factory = (await factoryModule).default;
++  if (typeof factory !== 'function') throw new Error('wasm 运行时没有导出 ModuleFactory');
++  const scope = globalThis as unknown as Record<string, unknown>;
++  scope.ModuleFactory = factory;
++  if (typeof scope.custom_dbg !== 'function') scope.custom_dbg = console.warn.bind(console);
++}
++
++/** 识别 Worker 脚本（打包后的 handWorker）解压后的 Blob URL，供 new Worker(..., {type:'module'}) 使用 */
++export function getWorkerBlobUrl(): Promise<string> {
++  // Worker 脚本没有压缩成 gzip 之外的二次编码：base64 → gunzip → 文本
++  const text = gunzip(b64ToBytes(readTag(ID_WORKER))).then((bytes) => new TextDecoder().decode(bytes));
++  return text.then((code) => blobUrl(new TextEncoder().encode(code), 'text/javascript'));
++}
+\ No newline at end of file
+diff --git a/src/camera/HandTracker.ts b/src/camera/HandTracker.ts
+index fe18cad..3bfeecd 100644
+--- a/src/camera/HandTracker.ts
++++ b/src/camera/HandTracker.ts
+@@ -10,6 +10,7 @@
+ import type { HandObservation } from '../gesture/types';
+ import { installNetworkGuard } from './NetworkGuard';
+ import { toObservations } from './observations';
++import { getWasmModuleBlobUrl, getWasmBinaryBlobUrl, getModelBuffer, ensureVisionModuleFactory } from './EmbeddedAssets';
+ 
+ export type Delegate = 'GPU' | 'CPU';
+ 
+@@ -151,10 +152,16 @@ export class HandTracker {
+     const vision = await loadVisionModule();
+     const importMs = performance.now() - importStarted;
+ 
+-    // forVisionTasks 用 `${basePath}/vision_wasm_internal.js` 拼路径，末尾多余的斜杠去掉。
+-    // 第二个参数 useModule = true 时改用 vision_wasm_module_internal.js（ES 模块版，见 wasmModule 说明）
+-    const base = (options.wasmBaseUrl ?? '').replace(/\/+$/, '');
+-    const fileset = await vision.FilesetResolver.forVisionTasks(base, options.wasmModule === true);
++    // 单文件版：wasm 运行时与模型改为从内嵌资源解出（Blob URL / Uint8Array），不再读同源目录
++    const inWorker = options.wasmModule === true;
++    const wasmJsUrl = await getWasmModuleBlobUrl();
++    const wasmBinUrl = await getWasmBinaryBlobUrl();
++    const modelBuffer = await getModelBuffer();
++    // Worker 里由 handWorker 的 self.import 钩子加载模块版加载器（动态 import blob URL），所以 loaderPath 给真实地址；
++    // 主线程自己 import 并挂好 ModuleFactory，再把 loaderPath 留空，让库跳过 <script> 标签加载
++    const fileset = inWorker
++      ? { wasmLoaderPath: wasmJsUrl, wasmBinaryPath: wasmBinUrl }
++      : { wasmLoaderPath: '', wasmBinaryPath: wasmBinUrl };
+ 
+     const requested: Delegate = options.delegate ?? 'GPU';
+     const numHands = options.numHands ?? 2;
+@@ -164,9 +171,11 @@ export class HandTracker {
+     for (const delegate of attempts) {
+       const createStarted = performance.now();
+       try {
++        // 库每次创建完会把 globalThis.ModuleFactory 清掉，每轮尝试前都要重新挂
++        if (!inWorker) await ensureVisionModuleFactory(wasmJsUrl);
+         const landmarker = await withTimeout(
+-          vision.HandLandmarker.createFromOptions(fileset, {
+-            baseOptions: { modelAssetPath: options.modelUrl, delegate },
++          vision.HandLandmarker.createFromOptions(fileset as never, {
++            baseOptions: { modelAssetBuffer: modelBuffer, delegate },
+             runningMode: 'VIDEO',
+             numHands,
+             minHandDetectionConfidence: options.minHandDetectionConfidence ?? 0.6,
+diff --git a/src/camera/WorkerBackend.ts b/src/camera/WorkerBackend.ts
+index 10a3d04..a768476 100644
+--- a/src/camera/WorkerBackend.ts
++++ b/src/camera/WorkerBackend.ts
+@@ -11,6 +11,7 @@
+ import type { HandObservation } from '../gesture/types';
+ import type { Delegate, HandTrackerOptions, HandTrackerTimings } from './HandTracker';
+ import type { WorkerRequest, WorkerResponse } from './workerProtocol';
++import { readDomAssets, getWorkerBlobUrl } from './EmbeddedAssets';
+ 
+ /** 一次推理的耗时分解（毫秒）：取帧 / Worker 里推理本身 / 其余（线程往返 + 主线程忙完才处理消息） */
+ export interface BackendLatency {
+@@ -58,8 +59,8 @@ export class WorkerBackend {
+     // 浏览器报 "Cannot use import statement outside a module"，后台线程直接失效。
+     // module worker 里没有可用的 importScripts，wasm 运行时的加载由 handWorker 里的
+     // self.import 钩子接管（细节见 handWorker.ts 顶部说明）。
+-    const worker = new Worker(new URL('./handWorker.ts', import.meta.url), {
+-      type: 'module',
++    // 单文件版：Worker 脚本内嵌在 HTML 里，运行时解压成 Blob URL 再拉起 module worker
++    const worker = new Worker(await getWorkerBlobUrl(), {
+       name: 'hand-tracker',
+     });
+     const createTimeoutMs = options.createTimeoutMs ?? 15000;
+@@ -105,6 +106,7 @@ export class WorkerBackend {
+           minHandPresenceConfidence: options.minHandPresenceConfidence ?? 0.6,
+           minTrackingConfidence: options.minTrackingConfidence ?? 0.5,
+           createTimeoutMs,
++          assets: readDomAssets(),
+         };
+         worker.postMessage(request);
+       },
+diff --git a/src/camera/handWorker.ts b/src/camera/handWorker.ts
+index d35b684..0e764a7 100644
+--- a/src/camera/handWorker.ts
++++ b/src/camera/handWorker.ts
+@@ -18,6 +18,7 @@
+  */
+ /// <reference lib="webworker" />
+ import { HandTracker } from './HandTracker';
++import { setWorkerAssets } from './EmbeddedAssets';
+ import type { WorkerRequest, WorkerResponse } from './workerProtocol';
+ 
+ /** Worker 全局。加载脚本会往上面挂 ModuleFactory / Module，所以按索引签名访问 */
+@@ -109,6 +110,8 @@ async function init(request: Extract<WorkerRequest, { type: 'init' }>): Promise<
+   if (initializing) return;
+   initializing = true;
+   try {
++    // 单文件版：主线程随 init 消息把内嵌的 wasm 与模型压缩字节传进来
++    if (request.assets) setWorkerAssets(request.assets);
+     // HandTracker.create 内部会先接管网络再加载会往外上报的库，顺序与主线程一致
+     const created = await HandTracker.create({
+       wasmBaseUrl: request.wasmBaseUrl,
+diff --git a/src/camera/workerProtocol.ts b/src/camera/workerProtocol.ts
+index 97b8863..fdf3569 100644
+--- a/src/camera/workerProtocol.ts
++++ b/src/camera/workerProtocol.ts
+@@ -7,6 +7,7 @@
+  */
+ import type { HandObservation } from '../gesture/types';
+ import type { Delegate } from './HandTracker';
++import type { CompressedAssets } from './EmbeddedAssets';
+ 
+ export interface WorkerInitRequest {
+   type: 'init';
+@@ -20,6 +21,8 @@ export interface WorkerInitRequest {
+   minHandPresenceConfidence: number;
+   minTrackingConfidence: number;
+   createTimeoutMs: number;
++  /** 单文件版：内嵌的 wasm 运行时与模型（gzip 字节，Worker 里没有 DOM 读不到标签，由主线程传来） */
++  assets?: CompressedAssets;
+ }
+ 
+ export interface WorkerFrameRequest {
+diff --git a/src/photos/photoLibrary.ts b/src/photos/photoLibrary.ts
+index a1b48c6..9715935 100644
+--- a/src/photos/photoLibrary.ts
++++ b/src/photos/photoLibrary.ts
+@@ -89,6 +89,8 @@ export function captionFromPhotoName(name: string): string {
+ 
+ /** 列出本地照片库里的图片。接口不可用（例如静态部署）时返回空数组。 */
+ export async function listLibraryPhotos(): Promise<LibraryPhoto[]> {
++  // 单文件离线版：file:// 下没有本地照片接口，直接返回空（避免控制台出现一条 CORS 报错）
++  if (typeof location !== 'undefined' && location.protocol === 'file:') return [];
+   try {
+     const response = await fetch(`${PHOTO_API_BASE}/list`, { cache: 'no-store' });
+     if (!response.ok) return [];
+diff --git a/src/ui/ui.css b/src/ui/ui.css
+index 1fe42c0..ebfcc4d 100644
+--- a/src/ui/ui.css
++++ b/src/ui/ui.css
+@@ -1062,3 +1062,163 @@
+     animation: none;
+   }
+ }
++
++/* ================= 手机端适配（单文件离线版补充） ================= */
++
++/* 竖屏手机：跳过按钮上移，避免和底部提示栏重叠 */
++@media (max-width: 760px) {
++  .ui .skip {
++    left: 12px;
++    right: auto;
++    bottom: 62px;
++  }
++
++  .ui .hints {
++    max-width: calc(100vw - 24px);
++  }
++}
++
++/* 矮屏 / 竖屏小屏：引导卡片限制在视口内并允许滚动，保证「开始体验」按钮永远点得到 */
++@media (max-height: 760px), (max-width: 480px) {
++  .guide {
++    padding: 10px;
++    overflow-y: auto;
++  }
++
++  .guide__card {
++    width: min(460px, 100%);
++    max-height: calc(100vh - 20px);
++    max-height: calc(100dvh - 20px);
++    overflow-y: auto;
++    -webkit-overflow-scrolling: touch;
++    padding: 16px 16px 12px;
++  }
++
++  .guide__kicker {
++    font-size: 9px;
++  }
++
++  .guide__title {
++    margin: 6px 0 4px;
++    font-size: 20px;
++  }
++
++  .guide__lead {
++    margin-bottom: 8px;
++    font-size: 12px;
++    line-height: 1.5;
++  }
++
++  .guide__list {
++    gap: 0;
++    margin-bottom: 10px;
++  }
++
++  .guide__row {
++    grid-template-columns: 30px 1fr;
++    gap: 8px;
++    padding: 5px 8px;
++  }
++
++  .guide__icon {
++    width: 28px;
++    height: 28px;
++    border-radius: 8px;
++  }
++
++  .guide__icon svg {
++    width: 16px;
++    height: 16px;
++  }
++
++  .guide__row b {
++    font-size: 13px;
++  }
++
++  .guide__row span:last-child {
++    grid-column: 2;
++    font-size: 12px;
++    line-height: 1.35;
++  }
++
++  .guide__start {
++    height: 40px;
++  }
++
++  .guide__foot {
++    margin-top: 8px;
++    font-size: 11px;
++  }
++
++  .guide__close {
++    top: 8px;
++    right: 8px;
++  }
++}
++
++/* 横屏手机（屏幕高度很矮）：收紧预览窗与右侧工具栏，隐藏底部提示条 */
++@media (max-height: 480px) {
++  .brand__meta,
++  .brand__text em {
++    display: none;
++  }
++
++  .ui .preview {
++    width: 132px;
++    top: 8px;
++    right: 8px;
++    padding: 5px;
++    gap: 5px;
++  }
++
++  .preview__privacy,
++  .preview__idle-text {
++    display: none;
++  }
++
++  .preview__idle-title {
++    font-size: 11px;
++  }
++
++  .ui .btn {
++    height: 30px;
++    padding: 0 10px;
++    font-size: 12px;
++  }
++
++  .ui .panel {
++    right: 8px;
++    bottom: 8px;
++    gap: 2px;
++    padding: 4px;
++  }
++
++  .tool {
++    width: 34px;
++    height: 34px;
++  }
++
++  .ui .meter {
++    display: none;
++  }
++
++  .ui .hints {
++    display: none;
++  }
++
++  .ui .skip {
++    right: 12px;
++    bottom: 10px;
++  }
++
++  .ui .toasts {
++    top: 56px;
++  }
++
++  .focus-layer__close {
++    top: 8px;
++    right: 150px;
++    width: 36px;
++    height: 36px;
++  }
++}
