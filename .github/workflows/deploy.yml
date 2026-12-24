@@ -1,0 +1,92 @@
+name: Build single-file HTML and publish
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout this repo
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+        with:
+          enable: true
+
+      - name: Fetch upstream project
+        run: git clone --depth 1 https://github.com/tongzhoubao/particle-christmas-tree.git work
+
+      - name: Apply single-file & mobile patches
+        run: cd work && git apply --whitespace=nowarn ../overlay/modifications.patch
+
+      - name: Install dependencies and build tools
+        run: |
+          cd work
+          npm install --ignore-scripts --no-audit --no-fund
+          npm install --no-save --no-audit --no-fund esbuild@0.28.2 fflate
+
+      - name: Build bundles
+        run: |
+          cd work
+          mkdir -p ../out
+          ./node_modules/.bin/esbuild src/main.ts --bundle --minify --format=esm --target=es2017 --outdir=../out --entry-names=main --loader:.woff2=dataurl --loader:.woff=ds
+dataurl --define:import.meta.env.BASE_URL='"./"'
+          ./node_modules/.bin/esbuild src/camera/handWorker.ts --bundle --minify --format=iife --target=es2017 --outfile=../out/worker.js
+
+      - name: Assemble single HTML
+        run: |
+          mkdir -p site
+          python3 scripts/make_single.py work out site/index.html
+          ls -lh site/index.html
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: site
+
+      - name: Mirror built HTML to site branch (for jsDelivr)
+        run: |
+          git config --global user.email "actions@github.com"
+          git config --global user.name "github-actions"
+          git clone --depth 1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" pub
+          cd pub
+          git checkout --orphan site
+          git rm -rf . >/dev/null 2>&1 || true
+          cp ../site/index.html index.html
+          git add -f index.html
+          git commit -m "publish single-file html"
+          git push -f origin site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
