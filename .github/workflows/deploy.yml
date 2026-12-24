@@ -34,7 +34,7 @@ jobs:
       - name: Configure Pages
         uses: actions/configure-pages@v5
         with:
-          enable: true
+          enablement: true
 
       - name: Fetch upstream project
         run: git clone --depth 1 https://github.com/tongzhoubao/particle-christmas-tree.git work
