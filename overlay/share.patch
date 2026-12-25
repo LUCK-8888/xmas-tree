@@ -1,0 +1,395 @@
+diff --git a/src/app/App.ts b/src/app/App.ts
+index 7747ff5..2ceb82b 100644
+--- a/src/app/App.ts
++++ b/src/app/App.ts
+@@ -26,7 +26,7 @@ import { SpiralBuilder } from '../particles/SpiralBuilder';
+ import { TreeStar } from '../particles/TreeStar';
+ import type { PhotoCard } from '../photos/PhotoCard';
+ import { PhotoManager } from '../photos/PhotoManager';
+-import { listGuestPhotos, saveGuestPhotos } from '../photos/guestPhotos';
++import { countGuestPhotos, listGuestPhotos, saveGuestPhotos } from '../photos/guestPhotos';
+ import {
+   uploadLibraryPhotos,
+   listLibraryPhotos,
+@@ -199,6 +199,7 @@ export class App {
+     toggleMusic: () => void this.toggleMusic(),
+     screenshot: () => this.screenshot(),
+     sharePage: () => void this.sharePage(),
++    copyLink: () => void this.copyLink(),
+     setQuality: (mode) => this.setQuality(mode),
+     closeFocus: () => this.photos?.unfocus(),
+     skipIntro: () => this.director?.skip(),
+@@ -822,6 +823,8 @@ export class App {
+     const guest = await listGuestPhotos();
+     if (this.photos.isDisposed) return;
+     if (guest.length > 0) {
++      // 本机已经有照片：直接呈现成品（跳过开场构建动画）
++      if (this.director.isPlaying) this.director.skip();
+       await this.addLibraryCards(guest);
+       return;
+     }
+@@ -893,6 +896,8 @@ export class App {
+         }
+       }
+       // 回退（静态站 / 访客模式）：直接从用户选中的文件解码，并把照片只存进本机浏览器（IndexedDB），不上传公网
++      // 先把内置示例插画收起来，画面里只留访客自己的照片
++      this.photos.removeDefaults();
+       const cards = await this.photos.addFiles(list);
+       let stored = 0;
+       try {
+@@ -922,8 +927,45 @@ export class App {
+     if (localStorage.getItem(MUSIC_PREF) === '1') void this.toggleMusic();
+   };
+ 
+-  /** 访客模式：转发本页链接（照片只保存在访客本机，不会随链接带走，也不会上传） */
++  /**
++   * 访客模式分享：
++   * - 本机有访客照片 → 把当前画面（圣诞树 + 拍立得照片）合成为一张“成品图”，
++   *   图片只在浏览器本机生成，不上传任何服务器；长按/保存后发给对方，对方点开图片就是带照片的成品。
++   * - 本机还没有照片 → 复制页面链接（对方打开后可以自己添加照片）。
++   */
+   private async sharePage(): Promise<void> {
++    let photos = 0;
++    try {
++      photos = await countGuestPhotos();
++    } catch {
++      photos = 0;
++    }
++    if (photos > 0) {
++      await this.shareFinished();
++      return;
++    }
++    await this.copyLink();
++  }
++
++  /** 生成并展示成品图分享层 */
++  private async shareFinished(): Promise<void> {
++    try {
++      if (this.director.isPlaying) this.director.skip();
++      if (this.photos.focused) this.photos.unfocus();
++      this.setMorph('tree');
++      // 等两帧让树形回落、照片卡片就位后再截图
++      await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
++      await new Promise<void>((resolve) => window.setTimeout(resolve, 900));
++      const image = this.sm.capture('image/jpeg', 0.92);
++      this.ui.showShareImage(image);
++    } catch (error) {
++      console.error('[分享]', error);
++      this.ui.toast({ message: '成品图生成失败，请再试一次', kind: 'error' });
++    }
++  }
++
++  /** 复制页面链接（不带照片，对方打开后可以自己添加照片） */
++  private async copyLink(): Promise<void> {
+     const url = `${location.origin}${location.pathname}`;
+     const data = { title: '极光粒子圣诞树 · 用双手点亮圣诞', text: '送你一棵可以用手势点亮的极光圣诞树', url };
+     try {
+@@ -936,7 +978,7 @@ export class App {
+         await nav.share(data);
+         return;
+       }
+     } catch {
+       // 用户取消分享或系统拒绝：继续走复制链接
+     }
+     try {
+@@ -947,7 +989,7 @@ export class App {
+         this.ui.toast({ message: '链接已复制，发给对方就能打开', kind: 'success' });
+         return;
+       }
+     } catch {
+       // 微信内置浏览器里剪贴板 API 可能不可用，走下面的手动复制兜底
+     }
+     window.prompt('复制下面的链接发给对方', url);
+     this.ui.toast({ message: '已显示链接，长按复制发给对方', kind: 'success' });
+   }
+ 
+diff --git a/src/photos/PhotoManager.ts b/src/photos/PhotoManager.ts
+index f2c3cb1..f1c99c9 100644
+--- a/src/photos/PhotoManager.ts
++++ b/src/photos/PhotoManager.ts
+@@ -259,6 +259,13 @@ export class PhotoManager implements SceneModule {
+     this.emit('cardsChanged', last);
+   }
+ 
++  /** 访客上传了照片：把内置示例卡片收起来，画面里只留访客自己的照片 */
++  removeDefaults(): void {
++    for (const card of [...this.list]) {
++      if (card.source === 'default') this.retire(card);
++    }
++  }
++
+   /**
+    * 本地照片上传：解码 JPG / PNG / WebP，生成新卡片并从树心飞出。
+    * 超过上限时替换最旧的上传卡片；解不出的一律跳过，不让一张坏文件打断整批。
+ diff --git a/src/photos/guestPhotos.ts b/src/photos/guestPhotos.ts
+index e0ab40c..59c092e 100644
+--- a/src/photos/guestPhotos.ts
++++ b/src/photos/guestPhotos.ts
+@@ -100,3 +100,19 @@ export async function saveGuestPhotos(files: File[]): Promise<number> {
+   });
+   return list.length;
+ }
++
++/** 本机已保存的访客照片数量（用于判断能否生成带照片的成品图） */
++export async function countGuestPhotos(): Promise<number> {
++  const db = await openDb();
++  if (!db) return 0;
++  return new Promise((resolve) => {
++    try {
++      const tx = db.transaction(STORE, 'readonly');
++      const req = tx.objectStore(STORE).count();
++      req.onsuccess = () => resolve(Number(req.result) || 0);
++      req.onerror = () => resolve(0);
++    } catch {
++      resolve(0);
++    }
++  });
++}
+diff --git a/src/scene/SceneManager.ts b/src/scene/SceneManager.ts
+index f67d2dc..1e648c1 100644
+--- a/src/scene/SceneManager.ts
++++ b/src/scene/SceneManager.ts
+@@ -230,9 +230,9 @@ export class SceneManager {
+   }
+ 
+   /** 重新渲染一帧并立即导出 PNG（WebGL 的绘制缓冲只在同一任务内有效） */
+-  capture(type = 'image/png'): string {
++  capture(type = 'image/png', quality?: number): string {
+     this.render();
+-    return this.renderer.domElement.toDataURL(type);
++    return this.renderer.domElement.toDataURL(type, quality);
+   }
+ 
+   dispose(): void {
+diff --git a/src/ui/UI.ts b/src/ui/UI.ts
+index 26db109..553b60e 100644
+--- a/src/ui/UI.ts
++++ b/src/ui/UI.ts
+@@ -70,9 +70,17 @@ class UiController implements UI {
+   private readonly focusLayer: HTMLElement;
+   private readonly qualityButton: HTMLButtonElement;
+   private readonly musicButton: HTMLButtonElement;
++  private readonly shareSheet: HTMLElement;
++  private readonly shareImage: HTMLImageElement;
++  private readonly shareSave: HTMLAnchorElement;
+ 
+   private readonly onKeyDown = (event: KeyboardEvent): void => {
+-    if (event.key === 'Escape' && this.guide.visible) this.closeGuide();
++    if (event.key !== 'Escape') return;
++    if (this.shareSheet.classList.contains('is-visible')) {
++      this.hideShareImage();
++      return;
++    }
++    if (this.guide.visible) this.closeGuide();
+   };
+ 
+   constructor(root: HTMLElement, actions: UiActions, options?: UiOptions) {
+@@ -104,7 +112,7 @@ class UiController implements UI {
+         <button class="tool" type="button" data-testid="btn-burst" data-tip="能量爆发（B）"></button>
+         <button class="tool" type="button" data-testid="btn-music" data-tip="背景音乐（M）" aria-pressed="false"></button>
+         <button class="tool" type="button" data-testid="btn-screenshot" data-tip="保存画面截图（S）"></button>
+-        <button class="tool" type="button" data-testid="btn-share" data-tip="转发页面链接"></button>
++        <button class="tool" type="button" data-testid="btn-share" data-tip="生成成品图，发给对方"></button>
+         <button class="tool" type="button" data-testid="btn-quality" data-tip="画质：自动"></button>
+         <button class="tool" type="button" data-testid="btn-guide" data-tip="手势说明" aria-label="手势说明">${ICONS.help}</button>
+       </nav>
+@@ -134,6 +142,19 @@ class UiController implements UI {
+         <p class="focus-layer__hint">双手靠近 或 点击空白处，回到星河</p>
+       </div>
+ 
++      <div class="share-sheet" data-testid="share-sheet" role="dialog" aria-modal="true" aria-label="成品图分享">
++        <div class="share-sheet__card">
++          <p class="share-sheet__title">成品图已生成</p>
++          <img class="share-sheet__img" data-testid="share-image" alt="极光粒子圣诞树成品" />
++          <p class="share-sheet__hint">长按图片保存，发给 ta，对方点开图片就能看到成品<br />图片只在本机生成，不会上传到任何服务器</p>
++          <div class="share-sheet__actions">
++            <a class="share-sheet__btn share-sheet__btn--primary" data-testid="btn-share-save" download="极光圣诞树-成品.jpg">保存图片</a>
++            <button class="share-sheet__btn" type="button" data-testid="btn-share-copy-link">复制页面链接</button>
++            <button class="share-sheet__btn" type="button" data-testid="btn-share-close">关闭</button>
++          </div>
++        </div>
++      </div>
++
+       <div class="toasts" data-testid="toast-region" aria-live="polite"></div>
+     `;
+ 
+@@ -150,6 +171,9 @@ class UiController implements UI {
+     this.focusLayer = pick('[data-testid="focus-layer"]');
+     this.qualityButton = pick('[data-testid="btn-quality"]');
+     this.musicButton = pick('[data-testid="btn-music"]');
++    this.shareSheet = pick('[data-testid="share-sheet"]');
++    this.shareImage = pick('[data-testid="share-image"]');
++    this.shareSave = pick('[data-testid="btn-share-save"]');
+ 
+     this.preview = new CameraPreview(actions, { skeleton: options?.skeleton ?? true });
+     root.insertBefore(this.preview.root, pick('.panel'));
+@@ -161,6 +185,11 @@ class UiController implements UI {
+     this.skipButton.addEventListener('click', () => actions.skipIntro());
+     pick('[data-testid="btn-focus-close"]').addEventListener('click', () => actions.closeFocus());
+     pick('.focus-layer__scrim').addEventListener('click', () => actions.closeFocus());
++    pick('[data-testid="btn-share-close"]').addEventListener('click', () => this.hideShareImage());
++    pick('[data-testid="btn-share-copy-link"]').addEventListener('click', () => actions.copyLink());
++    this.shareSheet.addEventListener('click', (event) => {
++      if (event.target === this.shareSheet) this.hideShareImage();
++    });
+     window.addEventListener('keydown', this.onKeyDown);
+ 
+     this.render(INITIAL_STATE, () => true);
+@@ -189,7 +218,7 @@ class UiController implements UI {
+     setIcon('btn-replay', ICONS.replay, '重播开场构建');
+     setIcon('btn-music', ICONS.music, '背景音乐');
+     setIcon('btn-screenshot', ICONS.screenshot, '保存画面截图');
+-    setIcon('btn-share', ICONS.share, '转发页面链接');
++    setIcon('btn-share', ICONS.share, '生成成品图并转发');
+     setIcon('btn-quality', ICONS.gauge, '切换画质');
+ 
+     const fileInput = root.querySelector('[data-testid="file-input"]') as HTMLInputElement;
+@@ -302,6 +331,17 @@ class UiController implements UI {
+     this.toasts.show(input);
+   }
+ 
++  /** 弹出成品图分享层：图片只在本机生成，可长按保存或点“保存图片” */
++  showShareImage(imageUrl: string): void {
++    this.shareImage.src = imageUrl;
++    this.shareSave.href = imageUrl;
++    this.shareSheet.classList.add('is-visible');
++  }
++
++  private hideShareImage(): void {
++    this.shareSheet.classList.remove('is-visible');
++  }
++
+   dispose(): void {
+     window.removeEventListener('keydown', this.onKeyDown);
+     this.toasts.clear();
+diff --git a/src/ui/types.ts b/src/ui/types.ts
+index 71519f5..9cfefef 100644
+--- a/src/ui/types.ts
++++ b/src/ui/types.ts
+@@ -21,8 +21,10 @@ export interface UiActions {
+   replayBuild(): void;
+   toggleMusic(): void;
+   screenshot(): void;
+-  /** 访客模式：转发页面链接 */
++  /** 访客模式：有本机照片就生成成品图分享，没有照片就复制页面链接 */
+   sharePage(): void;
++  /** 访客模式：复制页面链接（不带照片） */
++  copyLink(): void;
+   setQuality(mode: 'auto' | QualityTier): void;
+   closeFocus(): void;
+   skipIntro(): void;
+@@ -73,6 +75,8 @@ export interface UI {
+   /** 更新可选的摄像头列表；摄像头没开、或只有一台时不显示选择框 */
+   setCameraDevices(devices: readonly CameraDeviceInfo[], currentLabel: string): void;
+   toast(input: UiToastInput | string): void;
++  /** 访客模式：弹出成品图分享层（长按保存 / 下载 / 复制链接） */
++  showShareImage(imageUrl: string): void;
+   /** 是否绘制手部骨骼与关键点 */
+   readonly skeletonVisible: boolean;
+   dispose(): void;
+diff --git a/src/ui/ui.css b/src/ui/ui.css
+index ebfcc4b..4a4e4f3 100644
+--- a/src/ui/ui.css
++++ b/src/ui/ui.css
+@@ -945,6 +945,101 @@
+   }
+ }
+ 
++/* ---------- 成品图分享层（访客模式） ---------- */
++
++.ui .share-sheet {
++  position: fixed;
++  inset: 0;
++  display: none;
++  align-items: center;
++  justify-content: center;
++  padding: 20px;
++  background: rgba(2, 4, 15, 0.72);
++  -webkit-backdrop-filter: blur(10px);
++  backdrop-filter: blur(10px);
++  z-index: 60;
++  pointer-events: auto;
++}
++
++.ui .share-sheet.is-visible {
++  display: flex;
++}
++
++.share-sheet__card {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  gap: 12px;
++  width: min(540px, 100%);
++  max-height: 94vh;
++  padding: 18px 18px 16px;
++  border-radius: 20px;
++  background: linear-gradient(160deg, rgba(22, 38, 82, 0.92), rgba(8, 14, 36, 0.94));
++  border: 1px solid rgba(170, 214, 255, 0.22);
++  box-shadow: 0 24px 70px rgba(0, 0, 0, 0.55);
++  overflow: auto;
++}
++
++.share-sheet__title {
++  margin: 0;
++  font: 700 16px/1.3 var(--font-ui);
++  color: var(--text);
++}
++
++.share-sheet__img {
++  display: block;
++  max-width: 100%;
++  max-height: 58vh;
++  border-radius: 14px;
++  border: 1px solid rgba(170, 214, 255, 0.18);
++  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.45);
++  -webkit-touch-callout: default;
++  -webkit-user-select: none;
++  user-select: none;
++}
++
++.share-sheet__hint {
++  margin: 0;
++  text-align: center;
++  font: 500 13px/1.65 var(--font-ui);
++  color: rgba(234, 242, 255, 0.78);
++}
++
++.share-sheet__actions {
++  display: flex;
++  flex-wrap: wrap;
++  justify-content: center;
++  gap: 10px;
++  width: 100%;
++}
++
++.share-sheet__btn {
++  display: inline-flex;
++  align-items: center;
++  justify-content: center;
++  height: 40px;
++  padding: 0 18px;
++  border-radius: 12px;
++  border: 1px solid rgba(170, 214, 255, 0.22);
++  background: rgba(255, 255, 255, 0.06);
++  color: var(--text);
++  font: 600 13px/1 var(--font-ui);
++  text-decoration: none;
++  cursor: pointer;
++}
++
++.share-sheet__btn--primary {
++  background: linear-gradient(135deg, rgba(110, 231, 255, 0.92), rgba(122, 162, 255, 0.94));
++  border-color: transparent;
++  color: #041024;
++}
++
++@media (max-width: 640px) {
++  .share-sheet__img {
++    max-height: 46vh;
++  }
++}
++
+ /* ---------- 响应式 ---------- */
+ 
+ @media (max-width: 1180px) {
