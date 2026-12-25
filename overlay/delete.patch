@@ -284,15 +284,6 @@ index 9cfefef..cee1e1c 100644
    delegate: 'GPU' | 'CPU' | null;
    inferenceFps: number;
    /** 推理是否在后台线程（Worker）里进行 */
-@@ -73,6 +75,8 @@ export interface UI {
-   /** 更新可选的摄像头列表；摄像头没开、或只有一台时不显示选择框 */
-   setCameraDevices(devices: readonly CameraDeviceInfo[], currentLabel: string): void;
-   toast(input: UiToastInput | string): void;
-+  /** 访客模式：弹出成品图分享层（长按保存 / 下载 / 复制链接） */
-+  showShareImage(imageUrl: string): void;
-   /** 是否绘制手部骨骼与关键点 */
-   readonly skeletonVisible: boolean;
-   dispose(): void;
 diff --git a/src/ui/ui.css b/src/ui/ui.css
 index 4a4e4f3..ae6b955 100644
 --- a/src/ui/ui.css
