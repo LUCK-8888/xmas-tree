@@ -1,0 +1,338 @@
+diff --git a/src/app/App.ts b/src/app/App.ts
+index 2ceb82b..ce6529e 100644
+--- a/src/app/App.ts
++++ b/src/app/App.ts
+@@ -26,7 +26,7 @@ import { SpiralBuilder } from '../particles/SpiralBuilder';
+ import { TreeStar } from '../particles/TreeStar';
+ import type { PhotoCard } from '../photos/PhotoCard';
+ import { PhotoManager } from '../photos/PhotoManager';
+-import { countGuestPhotos, listGuestPhotos, saveGuestPhotos } from '../photos/guestPhotos';
++import { countGuestPhotos, deleteGuestPhoto, listGuestPhotos, saveGuestPhotos } from '../photos/guestPhotos';
+ import {
+   uploadLibraryPhotos,
+   listLibraryPhotos,
+@@ -200,6 +200,7 @@ export class App {
+     screenshot: () => this.screenshot(),
+     sharePage: () => void this.sharePage(),
+     copyLink: () => void this.copyLink(),
++    deleteFocusedPhoto: () => void this.deleteFocusedPhoto(),
+     setQuality: (mode) => this.setQuality(mode),
+     closeFocus: () => this.photos?.unfocus(),
+     skipIntro: () => this.director?.skip(),
+@@ -621,10 +622,13 @@ export class App {
+   private dragOrigin = { x: 0, y: 0 };
+   private dragCard: PhotoCard | null = null;
+   private dragMoved = false;
++  /** 访客自己加的照片卡片 → 本机 IndexedDB 记录 id（用于删除单张照片） */
++  private readonly guestIds = new Map<PhotoCard, number>();
+ 
+   private onFocusChanged(focused: boolean): void {
+     if (!focused) this.sm.setFocusDistance(null);
+-    this.ui.update({ focused });
++    const card = focused ? this.photos.focused : null;
++    this.ui.update({ focused, focusedCanDelete: !!card && this.guestIds.has(card) });
+     if (focused) this.music.chime();
+   }
+ 
+@@ -840,7 +844,7 @@ export class App {
+   }
+ 
+   /** 把本地照片库里的图片加载成卡片，逐张解码，失败的不打断整批 */
+-  private async addLibraryCards(items: LibraryPhoto[]): Promise<void> {
++  private async addLibraryCards(items: Array<LibraryPhoto & { id?: number }>): Promise<void> {
+     for (const item of items) {
+       if (this.photos.isDisposed) break;
+       const bitmap = await this.fetchPhotoBitmap(item.url);
+@@ -849,7 +853,8 @@ export class App {
+         bitmap.close();
+         break;
+       }
+-      this.photos.addImage(bitmap, captionFromPhotoName(item.name));
++      const card = this.photos.addImage(bitmap, captionFromPhotoName(item.name));
++      if (typeof item.id === 'number') this.guestIds.set(card, item.id);
+       bitmap.close();
+     }
+   }
+@@ -899,14 +904,19 @@ export class App {
+       // 先把内置示例插画收起来，画面里只留访客自己的照片
+       this.photos.removeDefaults();
+       const cards = await this.photos.addFiles(list);
+-      let stored = 0;
++      let ids: number[] = [];
+       try {
+-        stored = await saveGuestPhotos(list);
++        ids = await saveGuestPhotos(list);
+       } catch {
+-        stored = 0;
++        ids = [];
+       }
++      // 卡片和本机记录对上号，之后点开某张照片就能删掉它
++      cards.forEach((card, i) => {
++        const id = ids[i];
++        if (typeof id === 'number') this.guestIds.set(card, id);
++      });
+       this.ui.toast({
+-        message: stored > 0 ? `已添加 ${cards.length} 张照片（只保存在本机，不会上传）` : `已添加 ${cards.length} 张照片`,
++        message: ids.length > 0 ? `已添加 ${cards.length} 张照片（只保存在本机，不会上传）` : `已添加 ${cards.length} 张照片`,
+         kind: 'success',
+       });
+     } catch (error) {
+@@ -964,6 +974,23 @@ export class App {
+     }
+   }
+ 
++  /** 删除当前展示的这张访客照片（画面里移除 + 本机 IndexedDB 里删掉） */
++  private async deleteFocusedPhoto(): Promise<void> {
++    const card = this.photos.focused;
++    if (!card) return;
++    const id = this.guestIds.get(card);
++    this.guestIds.delete(card);
++    this.photos.removeCard(card);
++    if (typeof id === 'number') {
++      try {
++        await deleteGuestPhoto(id);
++      } catch {
++        /* 本机数据库不可用时至少已经从画面里移除 */
++      }
++    }
++    this.ui.toast({ message: '已删除这张照片', kind: 'success' });
++  }
++
+   /** 复制页面链接（不带照片，对方打开后可以自己添加照片） */
+   private async copyLink(): Promise<void> {
+     const url = `${location.origin}${location.pathname}`;
+diff --git a/src/photos/PhotoManager.ts b/src/photos/PhotoManager.ts
+index f1c99c9..7c504f1 100644
+--- a/src/photos/PhotoManager.ts
++++ b/src/photos/PhotoManager.ts
+@@ -266,6 +266,11 @@ export class PhotoManager implements SceneModule {
+     }
+   }
+ 
++  /** 删除单张照片卡片（访客发现加错了照片时用） */
++  removeCard(card: PhotoCard): void {
++    this.retire(card);
++  }
++
+   /**
+    * 本地照片上传：解码 JPG / PNG / WebP，生成新卡片并从树心飞出。
+    * 超过上限时替换最旧的上传卡片；解不出的一律跳过，不让一张坏文件打断整批。
+diff --git a/src/photos/guestPhotos.ts b/src/photos/guestPhotos.ts
+index 59c092e..9e68e9b 100644
+--- a/src/photos/guestPhotos.ts
++++ b/src/photos/guestPhotos.ts
+@@ -4,6 +4,7 @@
+  */
+ 
+ export interface GuestPhotoEntry {
++  id: number;
+   name: string;
+   /** 指向内存中 Blob 的临时 URL，仅本页面生命周期内有效 */
+   url: string;
+@@ -43,10 +44,11 @@ export async function listGuestPhotos(): Promise<GuestPhotoEntry[]> {
+       const tx = db.transaction(STORE, 'readonly');
+       const req = tx.objectStore(STORE).getAll();
+       req.onsuccess = () => {
+-        const rows = (req.result as Array<{ name: string; blob: Blob; mtime: number }>) || [];
++        const rows = (req.result as Array<{ id: number; name: string; blob: Blob; mtime: number }>) || [];
+         rows.sort((a, b) => a.mtime - b.mtime);
+         resolve(
+           rows.slice(-MAX_STORED).map((row) => ({
++            id: row.id,
+             name: row.name,
+             url: URL.createObjectURL(row.blob),
+             size: row.blob.size,
+@@ -61,23 +63,29 @@ export async function listGuestPhotos(): Promise<GuestPhotoEntry[]> {
+   });
+ }
+ 
+-/** 把访客选择的图片存进本机 IndexedDB（只存本机，不联网），超出上限时丢弃最旧的 */
+-export async function saveGuestPhotos(files: File[]): Promise<number> {
++/** 把访客选择的图片存进本机 IndexedDB（只存本机，不联网），超出上限时丢弃最旧的；返回各条记录的 id */
++export async function saveGuestPhotos(files: File[]): Promise<number[]> {
+   const db = await openDb();
+-  if (!db) return 0;
++  if (!db) return [];
+   const list = files.filter((file) => !file.type || file.type.startsWith('image/'));
+-  if (list.length === 0) return 0;
+-  await new Promise<void>((resolve) => {
++  if (list.length === 0) return [];
++  const ids: number[] = await new Promise((resolve) => {
++    const out: number[] = [];
+     try {
+       const tx = db.transaction(STORE, 'readwrite');
+       const store = tx.objectStore(STORE);
+       const base = Date.now();
+-      list.forEach((file, i) => store.add({ name: file.name, blob: file, mtime: base + i }));
+-      tx.oncomplete = () => resolve();
+-      tx.onerror = () => resolve();
+-      tx.onabort = () => resolve();
++      list.forEach((file, i) => {
++        const req = store.add({ name: file.name, blob: file, mtime: base + i });
++        req.onsuccess = () => {
++          out[i] = Number(req.result);
++        };
++      });
++      tx.oncomplete = () => resolve(out);
++      tx.onerror = () => resolve(out);
++      tx.onabort = () => resolve(out);
+     } catch {
+-      resolve();
++      resolve(out);
+     }
+   });
+   await new Promise<void>((resolve) => {
+@@ -98,7 +106,24 @@ export async function saveGuestPhotos(files: File[]): Promise<number> {
+       resolve();
+     }
+   });
+-  return list.length;
++  return ids;
++}
++
++/** 删除本机保存的一张访客照片（id 来自 listGuestPhotos / saveGuestPhotos） */
++export async function deleteGuestPhoto(id: number): Promise<void> {
++  const db = await openDb();
++  if (!db) return;
++  await new Promise<void>((resolve) => {
++    try {
++      const tx = db.transaction(STORE, 'readwrite');
++      tx.objectStore(STORE).delete(id);
++      tx.oncomplete = () => resolve();
++      tx.onerror = () => resolve();
++      tx.onabort = () => resolve();
++    } catch {
++      resolve();
++    }
++  });
+ }
+ 
+ /** 本机已保存的访客照片数量（用于判断能否生成带照片的成品图） */
+diff --git a/src/ui/UI.ts b/src/ui/UI.ts
+index 553b60e..02503b0 100644
+--- a/src/ui/UI.ts
++++ b/src/ui/UI.ts
+@@ -43,6 +43,7 @@ const INITIAL_STATE: UiState = {
+   qualityMode: 'auto',
+   musicOn: false,
+   focused: false,
++  focusedCanDelete: false,
+   delegate: null,
+   inferenceFps: 0,
+   trackerThreaded: false,
+@@ -73,6 +74,7 @@ class UiController implements UI {
+   private readonly shareSheet: HTMLElement;
+   private readonly shareImage: HTMLImageElement;
+   private readonly shareSave: HTMLAnchorElement;
++  private readonly focusDelete: HTMLButtonElement;
+ 
+   private readonly onKeyDown = (event: KeyboardEvent): void => {
+     if (event.key !== 'Escape') return;
+@@ -139,6 +141,7 @@ class UiController implements UI {
+       <div class="focus-layer" data-testid="focus-layer">
+         <div class="focus-layer__scrim" data-interactive></div>
+         <button class="focus-layer__close" type="button" data-testid="btn-focus-close" aria-label="关闭照片展示">${ICONS.close}</button>
++        <button class="focus-layer__delete" type="button" data-testid="btn-focus-delete">删除这张照片</button>
+         <p class="focus-layer__hint">双手靠近 或 点击空白处，回到星河</p>
+       </div>
+ 
+@@ -174,6 +177,7 @@ class UiController implements UI {
+     this.shareSheet = pick('[data-testid="share-sheet"]');
+     this.shareImage = pick('[data-testid="share-image"]');
+     this.shareSave = pick('[data-testid="btn-share-save"]');
++    this.focusDelete = pick('[data-testid="btn-focus-delete"]');
+ 
+     this.preview = new CameraPreview(actions, { skeleton: options?.skeleton ?? true });
+     root.insertBefore(this.preview.root, pick('.panel'));
+@@ -185,6 +189,7 @@ class UiController implements UI {
+     this.skipButton.addEventListener('click', () => actions.skipIntro());
+     pick('[data-testid="btn-focus-close"]').addEventListener('click', () => actions.closeFocus());
+     pick('.focus-layer__scrim').addEventListener('click', () => actions.closeFocus());
++    this.focusDelete.addEventListener('click', () => actions.deleteFocusedPhoto());
+     pick('[data-testid="btn-share-close"]').addEventListener('click', () => this.hideShareImage());
+     pick('[data-testid="btn-share-copy-link"]').addEventListener('click', () => actions.copyLink());
+     this.shareSheet.addEventListener('click', (event) => {
+@@ -298,6 +303,9 @@ class UiController implements UI {
+       // 用户已经在端详照片了（比如开着摄像头时直接用手势聚焦）：操作引导不该再盖在照片上
+       if (next.focused && this.guide.visible) this.closeGuide();
+     }
++    if (changed('focused') || changed('focusedCanDelete')) {
++      this.focusDelete.classList.toggle('is-visible', next.focused && next.focusedCanDelete);
++    }
+     if (changed('intro')) {
+       const done = next.intro === 'done';
+       this.skipButton.classList.toggle('is-visible', !done);
+diff --git a/src/ui/types.ts b/src/ui/types.ts
+index 9cfefef..cee1e1c 100644
+--- a/src/ui/types.ts
++++ b/src/ui/types.ts
+@@ -25,6 +25,8 @@ export interface UiActions {
+   sharePage(): void;
+   /** 访客模式：复制页面链接（不带照片） */
+   copyLink(): void;
++  /** 访客模式：删除当前展示的那张照片（加错了照片时用） */
++  deleteFocusedPhoto(): void;
+   setQuality(mode: 'auto' | QualityTier): void;
+   closeFocus(): void;
+   skipIntro(): void;
+@@ -46,6 +48,8 @@ export interface UiState {
+   qualityMode: 'auto' | QualityTier;
+   musicOn: boolean;
+   focused: boolean;
++  /** 当前展示的是访客自己加的照片，可以删除 */
++  focusedCanDelete: boolean;
+   delegate: 'GPU' | 'CPU' | null;
+   inferenceFps: number;
+   /** 推理是否在后台线程（Worker）里进行 */
+@@ -73,6 +75,8 @@ export interface UI {
+   /** 更新可选的摄像头列表；摄像头没开、或只有一台时不显示选择框 */
+   setCameraDevices(devices: readonly CameraDeviceInfo[], currentLabel: string): void;
+   toast(input: UiToastInput | string): void;
++  /** 访客模式：弹出成品图分享层（长按保存 / 下载 / 复制链接） */
++  showShareImage(imageUrl: string): void;
+   /** 是否绘制手部骨骼与关键点 */
+   readonly skeletonVisible: boolean;
+   dispose(): void;
+diff --git a/src/ui/ui.css b/src/ui/ui.css
+index 4a4e4f3..ae6b955 100644
+--- a/src/ui/ui.css
++++ b/src/ui/ui.css
+@@ -741,6 +741,38 @@
+   border-color: rgba(143, 211, 255, 0.7);
+ }
+ 
++/* 访客删除加错的照片：只在展示访客自己加的照片时出现 */
++.focus-layer__delete {
++  position: absolute;
++  left: 50%;
++  bottom: 17vh;
++  transform: translateX(-50%);
++  display: none;
++  align-items: center;
++  justify-content: center;
++  height: 40px;
++  padding: 0 22px;
++  border-radius: 999px;
++  border: 1px solid rgba(255, 130, 130, 0.5);
++  background: rgba(46, 14, 20, 0.66);
++  color: #ffe1e1;
++  font: 600 13px/1 var(--font-ui);
++  letter-spacing: 0.04em;
++  -webkit-backdrop-filter: blur(14px);
++  backdrop-filter: blur(14px);
++  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.4);
++  cursor: pointer;
++}
++
++.focus-layer.is-visible .focus-layer__delete.is-visible {
++  display: inline-flex;
++}
++
++.focus-layer__delete:hover {
++  border-color: rgba(255, 150, 150, 0.85);
++  background: rgba(70, 16, 24, 0.75);
++}
++
+ .focus-layer__hint {
+   position: absolute;
+   left: 50%;
