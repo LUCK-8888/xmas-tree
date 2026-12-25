@@ -290,20 +290,54 @@ index 97b8863..fdf3569 100644
  
  export interface WorkerFrameRequest {
 diff --git a/src/photos/photoLibrary.ts b/src/photos/photoLibrary.ts
-index a1b48c6..9715935 100644
+index a1b48c6..3083ab5 100644
 --- a/src/photos/photoLibrary.ts
 +++ b/src/photos/photoLibrary.ts
-@@ -89,6 +89,8 @@ export function captionFromPhotoName(name: string): string {
+@@ -87,16 +87,36 @@ export function captionFromPhotoName(name: string): string {
+   return stem.replace(/^[\s._-]+|[\s._-]+$/g, '').slice(0, 40) || 'A Memory';
+ }
  
- /** 列出本地照片库里的图片。接口不可用（例如静态部署）时返回空数组。 */
+-/** 列出本地照片库里的图片。接口不可用（例如静态部署）时返回空数组。 */
++/** 从接口/清单返回的 JSON 里挑出结构合法的照片记录 */
++function pickPhotoEntries(data: unknown): LibraryPhoto[] {
++  const files = data && typeof data === 'object' ? (data as { files?: unknown }).files : null;
++  if (!Array.isArray(files)) return [];
++  return (files as LibraryPhoto[]).filter(
++    (item) => item && typeof item.name === 'string' && typeof item.url === 'string',
++  );
++}
++
++/**
++ * 列出本地照片库里的图片。接口不可用（例如静态部署）时回退到随站点发布的
++ * `user-photos/manifest.json` 静态清单；都没有则返回空数组。
++ */
  export async function listLibraryPhotos(): Promise<LibraryPhoto[]> {
 +  // 单文件离线版：file:// 下没有本地照片接口，直接返回空（避免控制台出现一条 CORS 报错）
 +  if (typeof location !== 'undefined' && location.protocol === 'file:') return [];
    try {
      const response = await fetch(`${PHOTO_API_BASE}/list`, { cache: 'no-store' });
++    if (response.ok) {
++      const items = pickPhotoEntries(await response.json());
++      if (items.length > 0) return items;
++    }
++  } catch {
++    // 静态部署没有本地照片接口，继续尝试静态清单
++  }
++  // 静态站点：读取随站点一起发布的 user-photos/manifest.json（由构建时生成）
++  try {
++    const response = await fetch(`${PHOTO_FILE_BASE}/manifest.json`, { cache: 'no-store' });
      if (!response.ok) return [];
+-    const data: unknown = await response.json();
+-    if (!data || typeof data !== 'object' || !Array.isArray((data as { files?: unknown }).files)) return [];
+-    return (data as { files: LibraryPhoto[] }).files.filter(
+-      (item) => item && typeof item.name === 'string' && typeof item.url === 'string',
+-    );
++    return pickPhotoEntries(await response.json());
+   } catch {
+     return [];
+   }
 diff --git a/src/ui/ui.css b/src/ui/ui.css
-index 1fe42c0..ebfcc4d 100644
+index 1fe42c0..ebfc4d 100644
 --- a/src/ui/ui.css
 +++ b/src/ui/ui.css
 @@ -1062,3 +1062,163 @@
