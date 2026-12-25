@@ -84,25 +84,6 @@ index 7747ff5..2ceb82b 100644
      const url = `${location.origin}${location.pathname}`;
      const data = { title: '极光粒子圣诞树 · 用双手点亮圣诞', text: '送你一棵可以用手势点亮的极光圣诞树', url };
      try {
-@@ -936,7 +978,7 @@ export class App {
-         await nav.share(data);
-         return;
-       }
-     } catch {
-       // 用户取消分享或系统拒绝：继续走复制链接
-     }
-     try {
-@@ -947,7 +989,7 @@ export class App {
-         this.ui.toast({ message: '链接已复制，发给对方就能打开', kind: 'success' });
-         return;
-       }
-     } catch {
-       // 微信内置浏览器里剪贴板 API 可能不可用，走下面的手动复制兜底
-     }
-     window.prompt('复制下面的链接发给对方', url);
-     this.ui.toast({ message: '已显示链接，长按复制发给对方', kind: 'success' });
-   }
- 
 diff --git a/src/photos/PhotoManager.ts b/src/photos/PhotoManager.ts
 index f2c3cb1..f1c99c9 100644
 --- a/src/photos/PhotoManager.ts
@@ -121,7 +102,7 @@ index f2c3cb1..f1c99c9 100644
    /**
     * 本地照片上传：解码 JPG / PNG / WebP，生成新卡片并从树心飞出。
     * 超过上限时替换最旧的上传卡片；解不出的一律跳过，不让一张坏文件打断整批。
- diff --git a/src/photos/guestPhotos.ts b/src/photos/guestPhotos.ts
+diff --git a/src/photos/guestPhotos.ts b/src/photos/guestPhotos.ts
 index e0ab40c..59c092e 100644
 --- a/src/photos/guestPhotos.ts
 +++ b/src/photos/guestPhotos.ts
